@@ -1,70 +1,70 @@
-using System.Globalization;
-using System.Text;
 using LarmPdf.Core;
-internal static class Program
+
+int passed = 0;
+void Test(string title, Action action)
 {
-    private sealed class InlineProgress : IProgress<ProgressEvent>
-    {
-        private readonly SessionLogger log;
-        public InlineProgress(SessionLogger log) => this.log = log;
-        public void Report(ProgressEvent value) => log.Write(value.Level, value.Message);
-    }
-    private static int InspectVector(string source, string handoff)
-    {
-        try
-        {
-            string folder = OutputStore.CreateSessionDirectory(OutputStore.DefaultOutput);
-            string snapshot = Path.Combine(folder, "source.pdf");
-            File.Copy(source, snapshot, false);
-            var info = PdfAnalyzer.Analyze(snapshot);
-            var lines = new List<string> { "OK", folder, info.PageCount.ToString(CultureInfo.InvariantCulture), snapshot };
-            var pageFiles = VectorPageSplitter.Split(snapshot, folder, info);
-            foreach (var p in info.Pages) lines.Add(FormattableString.Invariant($"{p.WidthPt:R}\t{p.HeightPt:R}\t{pageFiles[p.Index-1]}"));
-            File.WriteAllLines(handoff, lines, Encoding.Unicode);
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            try { File.WriteAllText(handoff, "ERROR\r\n" + ex, Encoding.Unicode); } catch { }
-            return 1;
-        }
-    }
-    [STAThread]
-    private static int Main(string[] args)
-    {
-        if (args.Length == 3 && args[0] == "--vector-inspect") return InspectVector(args[1], args[2]);
-        if (args.Length != 3 && (args.Length != 4 || args[3] != "--large")) return 2;
-        string handoff = args[2];
-        SessionManifest? manifest = null;
-        try
-        {
-            int dpi = int.Parse(args[1], CultureInfo.InvariantCulture);
-            var info = PdfAnalyzer.Analyze(args[0]);
-            long worst = DpiGuards.Validate(info.Pages, dpi);
-            manifest = new SessionManifest { SourcePdf = info.SourcePath, Directory = OutputStore.CreateSessionDirectory(OutputStore.DefaultOutput), Dpi = dpi, Target = "CorelDRAW native Docker handoff" };
-            using var log = new SessionLogger(manifest.SessionId);
-            try { log.Write("RAM", MemoryGuard.Advisory(worst)); } catch (Exception ex) { log.Write("WARN", "RAM advisory unavailable: " + ex.Message); }
-            foreach (var p in info.Pages)
-            {
-                var (w,h) = p.PixelsAt(dpi);
-                manifest.Pages.Add(new PageResult { PdfPage=p.Index, WidthPt=p.WidthPt, HeightPt=p.HeightPt, RotationDegrees=p.RotationDegrees, BoxPolicy=p.BoxPolicy, ExpectedWidthPx=w, ExpectedHeightPx=h });
-            }
-            OutputStore.SaveManifest(manifest);
-            PdfRenderer.Render(info, manifest, new InlineProgress(log), log, CancellationToken.None);
-            if (manifest.VerifiedCount != info.PageCount) throw new InvalidDataException("Incomplete render");
-            manifest.Result="RENDER_VERIFIED_IMPORT_PENDING";
-            manifest.FinishedAt=DateTimeOffset.Now;
-            OutputStore.SaveManifest(manifest);
-            var lines = new List<string> { "OK", manifest.Directory, info.PageCount.ToString(CultureInfo.InvariantCulture) };
-            foreach(var p in manifest.Pages) lines.Add(FormattableString.Invariant($"{p.WidthPt:R}\t{p.HeightPt:R}\t{p.PngPath}"));
-            File.WriteAllLines(handoff, lines, Encoding.Unicode);
-            return 0;
-        }
-        catch(Exception ex)
-        {
-            if (manifest != null) { manifest.Result="FAILED"; manifest.Error=ex.ToString(); manifest.FinishedAt=DateTimeOffset.Now; try { OutputStore.SaveManifest(manifest); } catch {} }
-            try { File.WriteAllText(handoff, "ERROR\r\n"+ex, Encoding.Unicode); } catch {}
-            return 1;
-        }
-    }
+    try { action(); Console.WriteLine("PASS " + title); passed++; }
+    catch { Console.Error.WriteLine("FAIL " + title); throw; }
 }
+void Equal<T>(T expected, T actual)
+{
+    if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        throw new Exception($"Expected {expected}, got {actual}");
+}
+void Throws<T>(Action run) where T : Exception
+{
+    try { run(); }
+    catch (T) { return; }
+    throw new Exception("Expected " + typeof(T).Name);
+}
+
+Test("US Letter at 300 DPI", () =>
+{
+    var (w, h) = DpiGuards.Pixels(612, 792, 300);
+    Equal(2550, w); Equal(3300, h);
+});
+Test("DPI changes pixels, not physical dimensions", () =>
+{
+    var p = new PdfPageInfo(1, 612, 792, 0, "test");
+    var (w1, h1) = p.PixelsAt(150);
+    var (w2, h2) = p.PixelsAt(300);
+    Equal(w1 * 2, w2); Equal(h1 * 2, h2);
+    Equal(612.0, p.WidthPt);
+});
+Test("Landscape rotation dimension is preserved", () =>
+{
+    var p = new PdfPageInfo(1, 792, 612, 90, "test");
+    Equal((3300, 2550), p.PixelsAt(300));
+});
+Test("Reject invalid DPI", () =>
+{
+    Throws<ArgumentOutOfRangeException>(() => DpiGuards.Pixels(612, 792, 0));
+    Throws<ArgumentOutOfRangeException>(() => DpiGuards.Pixels(612, 792, -8));
+});
+Test("Reject bitmap beyond encoder buffer limit", () =>
+{
+    var pages = new[] { new PdfPageInfo(1, 10000, 9000, 0, "test") };
+    Throws<InvalidOperationException>(() => DpiGuards.Validate(pages, 300));
+});
+Test("Detect enormous pixel dimensions / overflow", () =>
+{
+    Throws<InvalidOperationException>(() => DpiGuards.Pixels(100000000, 100000000, 600));
+});
+Test("Mixed page dimension validation", () =>
+{
+    var pages = new [] { new PdfPageInfo(1, 612, 792, 0, "test"), new PdfPageInfo(2, 792, 612, 90, "test") };
+    long bytes = DpiGuards.Validate(pages, 150);
+    Equal((long)1275 * 1650 * 4, bytes);
+});
+Test("Admit 1064 MiB geometry without artificial limit", () =>
+{
+    var pages = new[] { new PdfPageInfo(1, 4008, 4008, 0, "test") };
+    long bytes = DpiGuards.Validate(pages, 300);
+    Equal(1115560000L, bytes);
+});
+Test("Admit 1600 MiB geometry without artificial limit", () =>
+{
+    var pages = new[] { new PdfPageInfo(1, 4800, 5040, 0, "test") };
+    Equal(1680000000L, DpiGuards.Validate(pages, 300));
+});
+Console.WriteLine($"{passed} / {passed} deterministic unit checks passed.");
